@@ -160,6 +160,10 @@ if "user_name" not in st.session_state:
     st.session_state.user_name = None
 if "login_at" not in st.session_state:
     st.session_state.login_at = None
+# Per-session "already seen" set of qids. A question counts as seen when the
+# kid reveals the answer (Browse / Flashcards) or submits an answer (Quiz).
+if "seen_qids" not in st.session_state:
+    st.session_state.seen_qids = set()
 
 # ---------------------------- login gate ----------------------------
 if not st.session_state.user_name:
@@ -257,11 +261,32 @@ with st.sidebar:
         st.caption("⚠️ Pair mode is on, so the Question-type filter is relaxed to keep each pair intact.")
 
     st.markdown("---")
+    # Session "seen" tracking
+    seen_count = len(st.session_state.seen_qids)
+    hide_seen = st.checkbox(
+        f"🙈 Hide questions I've already seen ({seen_count} seen this session)",
+        value=False,
+        help=(
+            "A question counts as 'seen' when you reveal its answer (Browse / "
+            "Flashcards) or submit an answer (Quiz). Turn this on to drill only "
+            "questions you haven't worked yet. Cleared when you log out."
+        ),
+    )
+    if seen_count > 0 and st.button("↺ Reset my 'seen' list", use_container_width=True):
+        st.session_state.seen_qids = set()
+        st.rerun()
+
+    st.markdown("---")
     st.caption(f"Session **#{st.session_state.sid}**")
     st.caption(f"Served this hour: **{len([t for t in st.session_state.seen_log if time.time()-t<3600])}** / {MAX_QS_PER_HOUR}")
 
 # ---------------------------- filter ----------------------------
 q = search.strip().lower()
+
+def _qid(r: dict) -> str:
+    """Stable id for a question row (same shape as Browse/Flashcards/Quiz use)."""
+    return f"{r['source']}|{r['kind']}|{r['number']}"
+
 
 def match(r: dict) -> bool:
     if r["topic"] not in topics_filter: return False
@@ -276,6 +301,8 @@ def match(r: dict) -> bool:
     if q:
         hay = (r["question"] + " " + r["answer"] + " " + r["topic"] + " " + r["source"]).lower()
         if q not in hay: return False
+    if hide_seen and _qid(r) in st.session_state.seen_qids:
+        return False
     return True
 
 filtered = [r for r in rows if match(r)]
@@ -297,7 +324,7 @@ st.markdown("## NSB Middle School – Sample Questions")
 
 # Build a filter-signature so Flashcard/Quiz state resets when filters change
 _topics_sig = ",".join(sorted(selected_topics)) if selected_topics else "ALL"
-filter_sig = f"{_topics_sig}|{subtopic}|{kind}|{fmt}|{q}|{mode}|pair={pair_mode}"
+filter_sig = f"{_topics_sig}|{subtopic}|{kind}|{fmt}|{q}|{mode}|pair={pair_mode}|hs={hide_seen}"
 def _build_shuffled_order(filtered_list, pair_on: bool) -> list[int]:
     """Return a SHUFFLED permutation of indices into `filtered_list`.
     When pair mode is on, shuffles whole TOSS-UP/BONUS pairs as a unit so
@@ -418,12 +445,13 @@ def render_question(r: dict, idx: int, is_primary: bool = True):
             meta_bits.append(f"orig: `{r['category_raw']}`")
         st.caption(" · ".join(meta_bits))
         st.markdown(r["question"])
-        qid = f"{r['source']}|{r['kind']}|{r['number']}"
+        qid = _qid(r)
         if st.session_state.reveal.get(qid):
             st.success(f"**Answer:** {r['answer']}")
         else:
             if st.button("👁 Reveal answer", key=f"rev-{st.session_state.page}-{idx}"):
                 st.session_state.reveal[qid] = True
+                st.session_state.seen_qids.add(qid)
                 st.rerun()
 
 # =================================================================
@@ -507,7 +535,13 @@ elif mode.startswith("🎴") or mode == "Flashcards":
     import random as _rand
 
     if not filtered:
-        st.info("No questions match your filters. Loosen the filters in the sidebar.")
+        if hide_seen and st.session_state.seen_qids:
+            st.success(f"🎉 You've seen every question matching your filters! "
+                       f"({len(st.session_state.seen_qids)} seen this session.) "
+                       f"Turn off **🙈 Hide seen** or hit **↺ Reset my 'seen' list** "
+                       f"in the sidebar to go through them again.")
+        else:
+            st.info("No questions match your filters. Loosen the filters in the sidebar.")
     else:
         n = len(filtered)
         idx = min(st.session_state.fc_idx, n - 1)
@@ -545,6 +579,8 @@ elif mode.startswith("🎴") or mode == "Flashcards":
         flip_label = "👁 Reveal answer" if not st.session_state.fc_flipped else "🙈 Hide answer"
         if c_bot[1].button(flip_label, use_container_width=True):
             st.session_state.fc_flipped = not st.session_state.fc_flipped
+            if st.session_state.fc_flipped:
+                st.session_state.seen_qids.add(_qid(r))
             st.rerun()
         if c_bot[2].button("Next card ⟶", disabled=idx >= n - 1, use_container_width=True):
             st.session_state.fc_idx = min(n - 1, idx + 1)
@@ -573,7 +609,13 @@ elif mode.startswith("✏️") or mode == "Quiz":
         return cur, best
 
     if not filtered:
-        st.info("No questions match your filters. Loosen the filters in the sidebar.")
+        if hide_seen and st.session_state.seen_qids:
+            st.success(f"🎉 You've worked every question matching your filters! "
+                       f"({len(st.session_state.seen_qids)} seen this session.) "
+                       f"Turn off **🙈 Hide seen** or hit **↺ Reset my 'seen' list** "
+                       f"in the sidebar to redo them.")
+        else:
+            st.info("No questions match your filters. Loosen the filters in the sidebar.")
     else:
         n = len(filtered)
         idx = min(st.session_state.fc_idx, n - 1)
@@ -657,6 +699,7 @@ elif mode.startswith("✏️") or mode == "Quiz":
             def _record(is_ok: bool, user_answer):
                 st.session_state.quiz_user_answer = user_answer
                 st.session_state.quiz_submitted = True
+                st.session_state.seen_qids.add(qid)
                 st.session_state.quiz_history.append({
                     "user": st.session_state.user_name,
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
