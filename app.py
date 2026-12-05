@@ -17,6 +17,8 @@ from pathlib import Path
 
 import streamlit as st
 
+import scores  # shared team leaderboard store
+
 # ---------------------------- config ----------------------------
 PAGE_SIZE = int(os.environ.get("NSB_PAGE_SIZE", 10))
 MIN_SECONDS_BETWEEN_PAGES = float(os.environ.get("NSB_MIN_PAGE_INTERVAL", 2.0))
@@ -165,6 +167,49 @@ if "login_at" not in st.session_state:
 if "seen_qids" not in st.session_state:
     st.session_state.seen_qids = set()
 
+def _render_leaderboard(container, compact: bool = False):
+    """Render the shared team leaderboard. `compact=True` is the sidebar form."""
+    kid_rows, guest_rows = scores.leaderboard_rows(KNOWN_KIDS)
+    medals = ["🥇", "🥈", "🥉"]
+    with container:
+        st.markdown(("#### " if compact else "### ") + "🏆 Team Leaderboard")
+        if not any(r["attempts"] for r in kid_rows) and not guest_rows:
+            st.caption("No one has answered a Quiz question yet — be the first! "
+                       "(Only Quiz answers count toward the team board.)")
+            return
+        # Kids
+        header = "| | Kid | Pts | Qs | Acc | 🏆 Best streak |" if not compact \
+                 else "| | Kid | Pts | Qs | Acc |"
+        sep    = "|---|---|---:|---:|---:|---:|" if not compact \
+                 else "|---|---|---:|---:|---:|"
+        lines = [header, sep]
+        for i, r in enumerate(kid_rows):
+            medal = medals[i] if i < 3 and r["attempts"] > 0 else "&nbsp;"
+            name = r["name"] if not compact else (r["name"].split()[0] if " " in r["name"] else r["name"])
+            if r["attempts"] == 0:
+                acc = "—"
+                streak = "—"
+            else:
+                acc = f"{r['accuracy']:.0f}%"
+                streak = f"🔥 {r['streak_best']}"
+            if compact:
+                lines.append(f"| {medal} | {name} | **{r['points']}** | {r['attempts']} | {acc} |")
+            else:
+                lines.append(f"| {medal} | {name} | **{r['points']}** | {r['attempts']} ({r['correct']} ✓) | {acc} | {streak} |")
+        st.markdown("\n".join(lines))
+        if guest_rows and not compact:
+            with st.expander(f"Guests ({len(guest_rows)})"):
+                st.markdown("| Name | Pts | Qs | Acc |")
+                st.markdown("|---|---:|---:|---:|")
+                for r in guest_rows:
+                    acc = f"{r['accuracy']:.0f}%" if r["attempts"] else "—"
+                    st.markdown(f"| {r['name']} | **{r['points']}** | {r['attempts']} | {acc} |")
+        st.caption(
+            f"Shared across everyone on the site · board started {scores.created_at_iso()} "
+            f"· resets on Streamlit Cloud container restart"
+        )
+
+
 # ---------------------------- login gate ----------------------------
 if not st.session_state.user_name:
     st.title("🧪 NSB Middle School Study Tool")
@@ -186,6 +231,10 @@ if not st.session_state.user_name:
         st.session_state.user_name = other.strip()[:40]
         st.session_state.login_at = time.time()
         st.rerun()
+
+    # Motivating pre-login leaderboard
+    st.markdown("---")
+    _render_leaderboard(st.container(), compact=False)
     st.stop()
 
 rows = load_rows(*_data_cache_key())
@@ -275,6 +324,9 @@ with st.sidebar:
     if seen_count > 0 and st.button("↺ Reset my 'seen' list", use_container_width=True):
         st.session_state.seen_qids = set()
         st.rerun()
+
+    st.markdown("---")
+    _render_leaderboard(st.sidebar, compact=True)
 
     st.markdown("---")
     st.caption(f"Session **#{st.session_state.sid}**")
@@ -700,6 +752,17 @@ elif mode.startswith("✏️") or mode == "Quiz":
                 st.session_state.quiz_user_answer = user_answer
                 st.session_state.quiz_submitted = True
                 st.session_state.seen_qids.add(qid)
+                # Update the shared team leaderboard (ephemeral /tmp file).
+                try:
+                    scores.record_attempt(
+                        user=st.session_state.user_name,
+                        topic=r["topic"],
+                        correct=is_ok,
+                        points=POINTS.get(r["kind"], 0) if is_ok else 0,
+                    )
+                except Exception:
+                    # Leaderboard failure must never break quiz flow.
+                    pass
                 st.session_state.quiz_history.append({
                     "user": st.session_state.user_name,
                     "at": time.strftime("%Y-%m-%d %H:%M:%S"),
@@ -785,8 +848,30 @@ elif mode.startswith("✏️") or mode == "Quiz":
                             key=f"override_{idx}",
                             help="Manual override if the fuzzy match was too strict",
                         ):
+                            pts = POINTS.get(r["kind"], 0)
                             last["correct"] = True
-                            last["points"] = POINTS.get(r["kind"], 0)
+                            last["points"] = pts
+                            # Mirror the correction to the shared leaderboard:
+                            # undo the previous wrong attempt and record a correct one.
+                            try:
+                                scores.record_attempt(
+                                    user=st.session_state.user_name,
+                                    topic=r["topic"],
+                                    correct=True,
+                                    points=pts,
+                                )
+                                # The original wrong attempt was already counted —
+                                # subtract 1 attempt to avoid double-counting.
+                                data = scores.load()
+                                u = data["users"].get(st.session_state.user_name)
+                                if u:
+                                    u["attempts"] = max(0, u["attempts"] - 1)
+                                    t = u["by_topic"].get(r["topic"])
+                                    if t:
+                                        t["attempts"] = max(0, t["attempts"] - 1)
+                                    scores._atomic_save(data)
+                            except Exception:
+                                pass
                             st.rerun()
 
         c_bot = st.columns([1, 1, 1])
@@ -886,6 +971,19 @@ if ADMIN_PASSWORD:
                         mime="text/csv",
                         use_container_width=True,
                     )
+
+                st.markdown("---")
+                st.markdown("**🏆 Team leaderboard controls**")
+                kid_rows, _ = scores.leaderboard_rows(KNOWN_KIDS)
+                total_pts = sum(r["points"] for r in kid_rows)
+                total_qs  = sum(r["attempts"] for r in kid_rows)
+                st.caption(f"Currently tracking {len(kid_rows)} kids · "
+                           f"{total_qs} Quiz attempts · {total_pts} NSB pts")
+                if st.button("🧹 Reset team leaderboard", type="secondary",
+                             help="Nukes all team scores. Use only when starting a new study week."):
+                    scores.reset_all()
+                    st.success("Leaderboard cleared.")
+                    st.rerun()
             elif pw:
                 st.error("Wrong password")
 
