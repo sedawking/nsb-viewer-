@@ -166,6 +166,13 @@ if "login_at" not in st.session_state:
 # kid reveals the answer (Browse / Flashcards) or submits an answer (Quiz).
 if "seen_qids" not in st.session_state:
     st.session_state.seen_qids = set()
+# Per-session self-graded answers in Browse mode: {qid: "right" | "wrong"}.
+# Used so a kid can't double-count the same question on the team leaderboard.
+if "graded" not in st.session_state:
+    st.session_state.graded = {}
+
+# NSB official scoring — same in Browse (self-graded) and Quiz.
+POINTS = {"TOSS-UP": 4, "BONUS": 10}
 
 def _render_leaderboard(container, compact: bool = False):
     """Render the shared team leaderboard. `compact=True` is the sidebar form."""
@@ -174,8 +181,8 @@ def _render_leaderboard(container, compact: bool = False):
     with container:
         st.markdown(("#### " if compact else "### ") + "🏆 Team Leaderboard")
         if not any(r["attempts"] for r in kid_rows) and not guest_rows:
-            st.caption("No one has answered a Quiz question yet — be the first! "
-                       "(Only Quiz answers count toward the team board.)")
+            st.caption("No one has scored yet — be the first! "
+                       "(Quiz answers and Browse self-grades both count.)")
             return
         # Kids
         header = "| | Kid | Pts | Qs | Acc | 🏆 Best streak |" if not compact \
@@ -500,6 +507,44 @@ def render_question(r: dict, idx: int, is_primary: bool = True):
         qid = _qid(r)
         if st.session_state.reveal.get(qid):
             st.success(f"**Answer:** {r['answer']}")
+            # ---- Self-grade (feeds the Team Leaderboard) --------------------
+            pts = POINTS.get(r["kind"], 0)
+            graded = st.session_state.graded.get(qid)
+            if graded is None:
+                st.caption(f"Did you get it? ({r['kind']} = **{pts} pts**)")
+                gcols = st.columns([1, 1, 3])
+                if gcols[0].button("✅ I got it right",
+                                   key=f"right-{st.session_state.page}-{idx}",
+                                   use_container_width=True):
+                    st.session_state.graded[qid] = "right"
+                    try:
+                        scores.record_attempt(
+                            user=st.session_state.user_name,
+                            topic=r["topic"],
+                            correct=True,
+                            points=pts,
+                        )
+                    except Exception:
+                        pass
+                    st.rerun()
+                if gcols[1].button("❌ I got it wrong",
+                                   key=f"wrong-{st.session_state.page}-{idx}",
+                                   use_container_width=True):
+                    st.session_state.graded[qid] = "wrong"
+                    try:
+                        scores.record_attempt(
+                            user=st.session_state.user_name,
+                            topic=r["topic"],
+                            correct=False,
+                            points=0,
+                        )
+                    except Exception:
+                        pass
+                    st.rerun()
+            elif graded == "right":
+                st.markdown(f":green[✅ **+{pts} pts** added to the team board]")
+            else:
+                st.markdown(":red[❌ Marked wrong — streak reset, no points]")
         else:
             if st.button("👁 Reveal answer", key=f"rev-{st.session_state.page}-{idx}"):
                 st.session_state.reveal[qid] = True
@@ -646,8 +691,7 @@ elif mode.startswith("✏️") or mode == "Quiz":
     import random as _rand
     from collections import defaultdict as _dd
 
-    # NSB official points.
-    POINTS = {"TOSS-UP": 4, "BONUS": 10}
+    # NSB official points (defined at module top-level).
 
     def _streaks(hist):
         """Return (current, best) streaks of correct answers in history order."""
