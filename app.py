@@ -78,18 +78,27 @@ def build_pair_index(rows: list[dict]) -> dict:
     return lookup
 
 
-def expand_pairs(filtered: list[dict], pair_index: dict) -> list[dict]:
+def expand_pairs(filtered: list[dict], pair_index: dict,
+                 partner_ok=None) -> list[dict]:
     """Given a filtered list, return the same rows plus any missing TOSS-UP or
     BONUS partners (identified by same source+number), re-sorted so each pair
-    sits together with TOSS-UP first."""
+    sits together with TOSS-UP first.
+
+    `partner_ok(row) -> bool` optionally gates which partners are allowed in.
+    Used to avoid cross-topic bleed (e.g. a Physics bonus whose NSB-assigned
+    toss-up was tagged Chemistry) when the user has an active topic filter.
+    """
     keys = {(r["source"], r["number"]) for r in filtered}
     seen = {id(r) for r in filtered}
     out = list(filtered)
     for k in keys:
         for partner in pair_index.get(k, []):
-            if id(partner) not in seen:
-                out.append(partner)
-                seen.add(id(partner))
+            if id(partner) in seen:
+                continue
+            if partner_ok is not None and not partner_ok(partner):
+                continue
+            out.append(partner)
+            seen.add(id(partner))
     out.sort(key=lambda r: (r["source"], r["number"], 0 if r["kind"] == "TOSS-UP" else 1))
     return out
 
@@ -371,9 +380,17 @@ filtered = [r for r in rows if match(r)]
 primary_ids = {id(r) for r in filtered}
 
 # Expand to full toss-up/bonus pairs if the user has that mode on.
+# When a topic filter is active, only pull in partners that ALSO match the
+# selected topic(s). This prevents cross-subject bleed where NSB happened to
+# pair (say) a Chemistry toss-up with a Physics bonus under the same number.
 pair_index = build_pair_index(rows)
 if pair_mode and filtered:
-    filtered = expand_pairs(filtered, pair_index)
+    if selected_topics:
+        _topic_set = set(selected_topics)
+        partner_gate = lambda row: row["topic"] in _topic_set
+    else:
+        partner_gate = None  # no topic filter → allow all partners
+    filtered = expand_pairs(filtered, pair_index, partner_ok=partner_gate)
 
 total_pages = max(1, (len(filtered) + PAGE_SIZE - 1) // PAGE_SIZE)
 st.session_state.page = min(max(1, st.session_state.page), total_pages)
